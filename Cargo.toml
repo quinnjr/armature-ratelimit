@@ -35,14 +35,11 @@ dashmap = "6.2"
 # HTTP types (for middleware)
 http = "1.5"
 bytes = "1.12"
-
-# Redis support (optional) - uses armature-redis for DI integration
-armature-redis = { version = "0.3", optional = true }
 redis = { version = "1.7", features = ["tokio-comp", "connection-manager"], optional = true }
 
 [features]
 default = []
-redis = ["dep:redis", "armature-redis"]
+redis = ["dep:redis"]
 full = ["redis"]
 
 [dev-dependencies]
