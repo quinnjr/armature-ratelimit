@@ -1,6 +1,6 @@
 [package]
 name = "armature-ratelimit"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.100"
 autobenches = false  # Disable auto-discovery, use explicit [[bench]] only
@@ -14,8 +14,8 @@ categories = ["web-programming", "network-programming"]
 
 [dependencies]
 # Armature core for Middleware trait
-armature-core = { version = "0.12" }
-armature-log = { version = "0.3" }
+armature-core = { version = "0.14" }
+armature-log = { version = "0.4" }
 
 # Core dependencies
 async-trait = "0.1"
