@@ -1,0 +1,68 @@
+name: Framework skew
+
+# `tests/application.rs` pins `armature-framework` in Cargo.toml, so the push and
+# PR runs only prove compatibility with that pin. This job moves the pin to the
+# newest published release every week and re-runs the same test, so a new
+# framework release that pulls in a different `armature-core` fails here
+# instead of at the next downstream release (the 0.7.0 skew).
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  latest-framework:
+    name: tests against latest armature-framework
+    runs-on: ubuntu-latest
+    steps:
+      # `persist-credentials: false`: nothing in this job pushes.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # `armature-testkit` is `publish = false`, so this crate's dev-dependency on
+      # it cannot come from the registry. It is the one sibling that still has to
+      # be present on disk; everything else resolves from crates.io.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: quinnjr/armature-testkit
+          # Pinned for the same reason as in test.yml.
+          ref: develop
+          path: armature-testkit
+          persist-credentials: false
+      - name: Move the checkout beside this crate
+        run: |
+          mkdir -p ../armature-testkit
+          cp -r armature-testkit/. ../armature-testkit/
+          rm -rf armature-testkit
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # No version argument: `cargo add` rewrites the existing requirement to the
+      # newest published release and keeps the dependency's other settings.
+      - name: Bump the armature-framework dev-dependency to the latest release
+        run: |
+          cargo add --dev armature-framework
+          git diff --stat -- Cargo.toml
+      - name: Test against the latest framework
+        run: cargo test --test application
+      - name: Report skew
+        if: failure()
+        run: |
+          echo "::error title=armature-framework skew::tests/application.rs failed against the latest published armature-framework. armature-ratelimit and the framework likely depend on different armature-core versions."
+          {
+            echo "### armature-framework skew"
+            echo
+            echo "The weekly check against the latest published \`armature-framework\` failed."
+            echo "Resolved versions:"
+            echo '```'
+            cargo tree --edges normal,dev -i armature-core || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
