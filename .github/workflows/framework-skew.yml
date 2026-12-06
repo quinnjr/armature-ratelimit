@@ -45,24 +45,50 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      # No version argument: `cargo add` rewrites the existing requirement to the
-      # newest published release and keeps the dependency's other settings.
+      # `@*` is an explicit requirement. Without a version, `cargo add` keeps the
+      # existing requirement, which would make this step a no-op. It rewrites the
+      # requirement to `*` and keeps `default-features = false`, so cargo resolves
+      # the newest published release.
       - name: Bump the armature-framework dev-dependency to the latest release
+        id: bump
         run: |
-          cargo add --dev armature-framework
+          cargo add --dev "armature-framework@*"
           git diff --stat -- Cargo.toml
+          grep armature-framework Cargo.toml
+          cargo tree -i armature-framework
       - name: Test against the latest framework
+        id: test
         run: cargo test --test application
-      - name: Report skew
+      # Three different failures end up here, so the message depends on which
+      # step failed instead of assuming skew.
+      - name: Report failure
         if: failure()
+        env:
+          BUMP: ${{ steps.bump.outcome }}
+          TEST: ${{ steps.test.outcome }}
         run: |
-          echo "::error title=armature-framework skew::tests/application.rs failed against the latest published armature-framework. armature-ratelimit and the framework likely depend on different armature-core versions."
+          if [ "$BUMP" = "failure" ]; then
+            title="could not bump armature-framework"
+            msg="cargo add or dependency resolution failed before any test ran. Likely causes: crates.io or network trouble, or the latest armature-framework needing a newer Rust than the stable toolchain or this crate's rust-version allows. This is not evidence of armature-core skew."
+          elif [ "$TEST" = "failure" ]; then
+            title="tests failed against the latest armature-framework"
+            msg="tests/application.rs failed against the latest published armature-framework. Possible causes: armature-core skew (see duplicates below), a newer MSRV, or a behavior change in the framework. Check the test log."
+          else
+            title="setup failed"
+            msg="A step before the bump failed (checkout, toolchain or cache). Check the log."
+          fi
+          echo "::error title=$title::$msg"
           {
-            echo "### armature-framework skew"
+            echo "### $title"
             echo
-            echo "The weekly check against the latest published \`armature-framework\` failed."
-            echo "Resolved versions:"
+            echo "$msg"
+            echo
+            echo "Duplicate crate versions in the dependency graph (\`cargo tree -d\`):"
             echo '```'
-            cargo tree --edges normal,dev -i armature-core || true
+            cargo tree -d --edges normal,dev || echo "cargo tree -d failed"
+            echo '```'
+            echo "Resolved armature-framework:"
+            echo '```'
+            cargo tree -i armature-framework || echo "cargo tree -i armature-framework failed"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
