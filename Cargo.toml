@@ -51,6 +51,7 @@ tokio-test = "0.4"
 # Docker is unavailable (see `skip_if_no_docker!`), so the default `cargo test`
 # never requires a container.
 armature-testkit = { path = "../armature-testkit", features = ["containers"] }
+armature-framework = "0.10"
 
 # Explicit bench targets only: a stray file under benches/ should not silently
 # become a target.

@@ -9,6 +9,10 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- End-to-end tests (`tests/application.rs`) mounting `RateLimitMiddleware` on a real `armature::Application`: per-socket-peer limiting, 429 with `Retry-After`, `X-Forwarded-For` ignored by default, and a check that the framework and this crate share one `armature-core`. `armature-framework` is now a dev-dependency so a core version skew (as in 0.7.0) fails CI.
+
 ## [0.8.0] - 2026-12-04
 
 ### Changed
