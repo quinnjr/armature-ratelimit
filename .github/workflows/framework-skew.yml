@@ -1,0 +1,94 @@
+name: Framework skew
+
+# `tests/application.rs` pins `armature-framework` in Cargo.toml, so the push and
+# PR runs only prove compatibility with that pin. This job moves the pin to the
+# newest published release every week and re-runs the same test, so a new
+# framework release that pulls in a different `armature-core` fails here
+# instead of at the next downstream release (the 0.7.0 skew).
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  latest-framework:
+    name: tests against latest armature-framework
+    runs-on: ubuntu-latest
+    steps:
+      # `persist-credentials: false`: nothing in this job pushes.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # `armature-testkit` is `publish = false`, so this crate's dev-dependency on
+      # it cannot come from the registry. It is the one sibling that still has to
+      # be present on disk; everything else resolves from crates.io.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: quinnjr/armature-testkit
+          # Pinned for the same reason as in test.yml.
+          ref: develop
+          path: armature-testkit
+          persist-credentials: false
+      - name: Move the checkout beside this crate
+        run: |
+          mkdir -p ../armature-testkit
+          cp -r armature-testkit/. ../armature-testkit/
+          rm -rf armature-testkit
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # `@*` is an explicit requirement. Without a version, `cargo add` keeps the
+      # existing requirement, which would make this step a no-op. It rewrites the
+      # requirement to `*` and keeps `default-features = false`, so cargo resolves
+      # the newest published release.
+      - name: Bump the armature-framework dev-dependency to the latest release
+        id: bump
+        run: |
+          cargo add --dev "armature-framework@*"
+          git diff --stat -- Cargo.toml
+          grep armature-framework Cargo.toml
+          cargo tree -i armature-framework
+      - name: Test against the latest framework
+        id: test
+        run: cargo test --test application
+      # Three different failures end up here, so the message depends on which
+      # step failed instead of assuming skew.
+      - name: Report failure
+        if: failure()
+        env:
+          BUMP: ${{ steps.bump.outcome }}
+          TEST: ${{ steps.test.outcome }}
+        run: |
+          if [ "$BUMP" = "failure" ]; then
+            title="could not bump armature-framework"
+            msg="cargo add or dependency resolution failed before any test ran. Likely causes: crates.io or network trouble, or the latest armature-framework needing a newer Rust than the stable toolchain or this crate's rust-version allows. This is not evidence of armature-core skew."
+          elif [ "$TEST" = "failure" ]; then
+            title="tests failed against the latest armature-framework"
+            msg="tests/application.rs failed against the latest published armature-framework. Possible causes: armature-core skew (see duplicates below), a newer MSRV, or a behavior change in the framework. Check the test log."
+          else
+            title="setup failed"
+            msg="A step before the bump failed (checkout, toolchain or cache). Check the log."
+          fi
+          echo "::error title=$title::$msg"
+          {
+            echo "### $title"
+            echo
+            echo "$msg"
+            echo
+            echo "Duplicate crate versions in the dependency graph (\`cargo tree -d\`):"
+            echo '```'
+            cargo tree -d --edges normal,dev || echo "cargo tree -d failed"
+            echo '```'
+            echo "Resolved armature-framework:"
+            echo '```'
+            cargo tree -i armature-framework || echo "cargo tree -i armature-framework failed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

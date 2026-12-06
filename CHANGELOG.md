@@ -9,6 +9,16 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- End-to-end tests (`tests/application.rs`) mounting `RateLimitMiddleware` on a real `armature::Application`: per-socket-peer limiting, 429 with a positive integer `Retry-After`, and `X-Forwarded-For` ignored by default.
+- CI guard against `armature-core` version skew (as in 0.7.0): `armature-framework` is now a dev-dependency, and the tests only compile when it and this crate share one `armature-core`.
+- Scheduled CI check (`.github/workflows/framework-skew.yml`, weekly and on demand) that bumps the `armature-framework` dev-dependency to the latest published release and re-runs `tests/application.rs`.
+
+### Fixed
+
+- `tests/application.rs` fails within a few seconds instead of hanging when an assertion panics, and the weekly framework check now really moves `armature-framework` to the latest release.
+
 ## [0.8.0] - 2026-12-04
 
 ### Changed
