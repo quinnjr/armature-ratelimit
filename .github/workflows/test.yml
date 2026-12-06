@@ -75,3 +75,42 @@ jobs:
       # `--all-targets` without `--all-features`: the MSRV claim is about the
       # crate as published with its defaults, not about every optional feature.
       - run: cargo check --all-targets
+
+  # `tests/application.rs` has OS-specific paths (binding 127.0.0.2 is skipped on
+  # macOS; the armature-h1 server thread is known to hang on Windows), so it
+  # runs on all three. The jobs above stay Linux-only.
+  application-os:
+    name: application test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # `armature-testkit` is `publish = false`, so this crate's dev-dependency on
+      # it cannot come from the registry. It is the one sibling that still has to
+      # be present on disk; everything else resolves from crates.io.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: quinnjr/armature-testkit
+          # Pinned for the same reason as in the jobs above.
+          ref: develop
+          path: armature-testkit
+          persist-credentials: false
+      # `shell: bash` because the Windows default is PowerShell, where
+      # `mkdir -p` and `cp -r` do not behave the same. Git Bash ships on the
+      # Windows runner.
+      - name: Move the checkout beside this crate
+        shell: bash
+        run: |
+          mkdir -p ../armature-testkit
+          cp -r armature-testkit/. ../armature-testkit/
+          rm -rf armature-testkit
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - run: cargo test --test application
