@@ -91,6 +91,11 @@ const START_ATTEMPTS: usize = 5;
 ///   `START_ATTEMPTS`, then the last error is panicked with).
 /// - readiness is a GET to a route returning a token unique to this attempt,
 ///   so a foreign listener that grabbed the port is never mistaken for ours.
+///
+/// Each failed readiness attempt leaks a server thread and its port until the
+/// process exits (`abort` cannot stop the blocking thread, see
+/// `run_with_bounded_shutdown`). Every extra `serve()` call in this binary adds
+/// one such thread, and one more 2 s wait at runtime shutdown.
 async fn serve(limit: u64) -> (u16, JoinHandle<Result<(), Error>>) {
     let mut last_err = String::new();
     for attempt in 1..=START_ATTEMPTS {
@@ -175,25 +180,56 @@ fn retry_after_secs(response: &str) -> u64 {
         .unwrap_or_else(|e| panic!("Retry-After {value:?} is not an integer ({e}): {response}"))
 }
 
-/// Runs `body` on a runtime that is shut down with a deadline instead of
-/// dropped.
-///
-/// `listen_on` (armature-core 0.14, `h1-backend`) serves from a blocking-pool
-/// thread that runs `armature-h1`'s server. On Windows that thread does not
-/// finish after the server is stopped (seen with armature-h1 0.7.1; cause not
-/// yet diagnosed upstream). Dropping a runtime waits for its blocking pool
-/// without limit, so under `#[tokio::test]` the test binary hung in about a
-/// third of runs. `shutdown_timeout` abandons the thread after 2 s instead; it
-/// dies with the test process.
-fn run_with_bounded_shutdown(body: impl std::future::Future<Output = ()>) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(body);
-    rt.shutdown_timeout(Duration::from_secs(2));
+/// Owns the runtime so that it is shut down with a deadline on every exit path,
+/// including a panic unwinding out of `block_on`. A plain drop of the runtime
+/// would wait without limit for the stuck server thread (see
+/// `run_with_bounded_shutdown`), turning a failed assertion into a CI hang.
+struct BoundedRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for BoundedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            // `shutdown_timeout` takes `self`, hence the `Option`.
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
 }
 
+/// Aborts the server task when dropped, also when a failed assertion unwinds.
+struct AbortOnDrop(JoinHandle<Result<(), Error>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs `body` on a runtime that is shut down with a 2 s deadline instead of
+/// dropped, on success and on panic.
+///
+/// What is known (armature-core 0.14 with armature-h1 0.7.1):
+/// - `Application::listen_on` serves from a `spawn_blocking` thread.
+/// - After the server task is aborted, that thread never exits. Every run
+///   reaches the 2 s deadline.
+/// - `JoinHandle::abort` cannot cancel `spawn_blocking` work, and `Application`
+///   has no graceful-stop API and no way to take a pre-bound listener.
+/// - Dropping a runtime waits for its blocking pool without limit, so with
+///   `#[tokio::test]` the binary hung in about a third of runs on Windows.
+///
+/// The root cause has not been diagnosed upstream.
+/// TODO: link the upstream armature-h1 issue once it is filed.
+///
+/// `shutdown_timeout` abandons the thread after 2 s; it dies with the test
+/// process.
+fn run_with_bounded_shutdown(body: impl std::future::Future<Output = ()>) {
+    let rt = BoundedRuntime(Some(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    ));
+    rt.0.as_ref().unwrap().block_on(body);
+}
 #[test]
 fn limits_per_socket_peer_and_ignores_x_forwarded_for() {
     run_with_bounded_shutdown(limits_per_socket_peer_and_ignores_x_forwarded_for_body());
@@ -202,6 +238,7 @@ fn limits_per_socket_peer_and_ignores_x_forwarded_for() {
 async fn limits_per_socket_peer_and_ignores_x_forwarded_for_body() {
     const N: u64 = 3;
     let (port, server) = serve(N).await;
+    let _server = AbortOnDrop(server);
 
     // Rotating X-Forwarded-For / X-Real-IP must not mint new buckets.
     for i in 0..N {
@@ -231,6 +268,4 @@ async fn limits_per_socket_peer_and_ignores_x_forwarded_for_body() {
         }
         Err(e) => panic!("cannot bind 127.0.0.2 ({:?}): {e}", e.kind()),
     }
-
-    server.abort();
 }
