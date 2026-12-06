@@ -17,7 +17,7 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
-- 	ests/application.rs fails within a few seconds instead of hanging when an assertion panics, and the weekly framework check now really moves rmature-framework to the latest release.
+- `tests/application.rs` fails within a few seconds instead of hanging when an assertion panics, and the weekly framework check now really moves `armature-framework` to the latest release.
 
 ## [0.8.0] - 2026-12-04
 
