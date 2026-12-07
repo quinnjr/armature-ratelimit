@@ -15,6 +15,10 @@ Earlier changes are recorded in the workspace [`CHANGELOG.md`](../CHANGELOG.md).
 - CI guard against `armature-core` version skew (as in 0.7.0): `armature-framework` is now a dev-dependency, and the tests only compile when it and this crate share one `armature-core`.
 - Scheduled CI check (`.github/workflows/framework-skew.yml`, weekly and on demand) that bumps the `armature-framework` dev-dependency to the latest published release and re-runs `tests/application.rs`.
 
+### Changed
+
+- `tests/application.rs` stops its server with `Application::listen_with_shutdown` and asserts the listen future returns `Ok`, replacing the runtime `shutdown_timeout` and abort guards that worked around armature-h1 0.7.1 never exiting its server thread. The suite runs in about 0.6 s instead of 2.6 s. Needs armature-core 0.14.1 (armature-h1 0.7.2) in the dev resolution.
+
 ### Fixed
 
 - `tests/application.rs` fails within a few seconds instead of hanging when an assertion panics, and the weekly framework check now really moves `armature-framework` to the latest release.

@@ -14,6 +14,7 @@ use armature::{Application, Container, Error, HttpRequest, HttpResponse, Router}
 use armature_ratelimit::{RateLimitMiddleware, RateLimiter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// A skew between this crate's `armature-core` and the one `armature-framework`
@@ -78,25 +79,50 @@ async fn get_from(src: &str, port: u16, extra_headers: &str) -> (u16, String) {
 
 const START_ATTEMPTS: usize = 5;
 
-/// Start a server whose 127.0.0.1 bucket holds `limit` requests, returning its
-/// port and task handle.
+/// A running test server. Dropping it without `stop` still ends the server:
+/// the dropped sender completes the shutdown signal.
+struct Server {
+    port: u16,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<Result<(), Error>>,
+}
+
+/// How long `listen_with_shutdown` may take to return after the signal. The
+/// core allows its shutdown grace plus 2 s; this leaves room beyond that.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+impl Server {
+    /// Fires the shutdown signal and requires the listen future to resolve
+    /// with `Ok`, i.e. the server really stopped.
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        join_stopped(self.task).await.expect("server stops cleanly");
+    }
+}
+
+async fn join_stopped(task: JoinHandle<Result<(), Error>>) -> Result<(), String> {
+    match tokio::time::timeout(STOP_TIMEOUT, task).await {
+        Err(_) => Err(format!("server did not stop within {STOP_TIMEOUT:?}")),
+        Ok(Err(e)) => Err(format!("server task died: {e}")),
+        Ok(Ok(Err(e))) => Err(format!("listen_with_shutdown failed: {e}")),
+        Ok(Ok(Ok(()))) => Ok(()),
+    }
+}
+
+/// Start a server whose 127.0.0.1 bucket holds `limit` requests.
 ///
-/// `armature::Application` (armature-core 0.14) can only bind through
-/// `listen_on(addr)`: it cannot bind port 0 and report the address, and it has
-/// no entry point taking a pre-bound listener. So a small race remains between
-/// choosing a free port and the server binding it. It is contained, not
-/// removed:
-/// - `listen_on`'s result is kept; if the task ends during startup its error
+/// `armature::Application` (armature-core 0.14) can only bind through an
+/// address: it cannot bind port 0 and report the address, and it has no entry
+/// point taking a pre-bound listener. So a small race remains between choosing
+/// a free port and the server binding it. It is contained, not removed:
+/// - the listen result is kept; if the task ends during startup its error
 ///   fails the attempt and startup is retried on a new port (up to
 ///   `START_ATTEMPTS`, then the last error is panicked with).
 /// - readiness is a GET to a route returning a token unique to this attempt,
 ///   so a foreign listener that grabbed the port is never mistaken for ours.
 ///
-/// Each failed readiness attempt leaks a server thread and its port until the
-/// process exits (`abort` cannot stop the blocking thread, see
-/// `run_with_bounded_shutdown`). Every extra `serve()` call in this binary adds
-/// one such thread, and one more 2 s wait at runtime shutdown.
-async fn serve(limit: u64) -> (u16, JoinHandle<Result<(), Error>>) {
+/// A failed attempt stops its server through its signal before retrying.
+async fn serve(limit: u64) -> Server {
     let mut last_err = String::new();
     for attempt in 1..=START_ATTEMPTS {
         match try_serve(limit).await {
@@ -109,8 +135,7 @@ async fn serve(limit: u64) -> (u16, JoinHandle<Result<(), Error>>) {
     }
     panic!("server did not start after {START_ATTEMPTS} attempts: {last_err}");
 }
-
-async fn try_serve(limit: u64) -> Result<(u16, JoinHandle<Result<(), Error>>), String> {
+async fn try_serve(limit: u64) -> Result<Server, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -136,7 +161,13 @@ async fn try_serve(limit: u64) -> Result<(u16, JoinHandle<Result<(), Error>>), S
     let app = Application::new(Container::new(), router)
         .use_middleware(RateLimitMiddleware::new(limiter));
     let port = free_port();
-    let mut handle = tokio::spawn(async move { app.listen_on(([127, 0, 0, 1], port)).await });
+    let (stop, stop_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        app.listen_with_shutdown(([127, 0, 0, 1], port), async move {
+            let _ = stop_rx.await;
+        })
+        .await
+    });
 
     for _ in 0..100 {
         if handle.is_finished() {
@@ -152,18 +183,25 @@ async fn try_serve(limit: u64) -> Result<(u16, JoinHandle<Result<(), Error>>), S
             let sock = TcpSocket::new_v4().unwrap();
             let (status, text) = get_with(sock, port, "/__token", "").await;
             if status == 200 && text.ends_with(&token) {
-                return Ok((port, handle));
+                return Ok(Server {
+                    port,
+                    stop,
+                    task: handle,
+                });
             }
-            handle.abort();
-            let _ = (&mut handle).await;
+            let _ = stop.send(());
+            let stopped = join_stopped(handle).await;
             return Err(format!(
-                "port {port} answered, but not with this server's token: {text:?}"
+                "port {port} answered, but not with this server's token: {text:?} (stopping it: {stopped:?})"
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    handle.abort();
-    Err(format!("server on port {port} did not become ready in 5s"))
+    let _ = stop.send(());
+    let stopped = join_stopped(handle).await;
+    Err(format!(
+        "server on port {port} did not become ready in 5s (stopping it: {stopped:?})"
+    ))
 }
 
 fn retry_after_secs(response: &str) -> u64 {
@@ -180,65 +218,11 @@ fn retry_after_secs(response: &str) -> u64 {
         .unwrap_or_else(|e| panic!("Retry-After {value:?} is not an integer ({e}): {response}"))
 }
 
-/// Owns the runtime so that it is shut down with a deadline on every exit path,
-/// including a panic unwinding out of `block_on`. A plain drop of the runtime
-/// would wait without limit for the stuck server thread (see
-/// `run_with_bounded_shutdown`), turning a failed assertion into a CI hang.
-struct BoundedRuntime(Option<tokio::runtime::Runtime>);
-
-impl Drop for BoundedRuntime {
-    fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
-            // `shutdown_timeout` takes `self`, hence the `Option`.
-            rt.shutdown_timeout(Duration::from_secs(2));
-        }
-    }
-}
-
-/// Aborts the server task when dropped, also when a failed assertion unwinds.
-struct AbortOnDrop(JoinHandle<Result<(), Error>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Runs `body` on a runtime that is shut down with a 2 s deadline instead of
-/// dropped, on success and on panic.
-///
-/// What is known (armature-core 0.14 with armature-h1 0.7.1):
-/// - `Application::listen_on` serves from a `spawn_blocking` thread.
-/// - After the server task is aborted, that thread never exits. Every run
-///   reaches the 2 s deadline.
-/// - `JoinHandle::abort` cannot cancel `spawn_blocking` work, and `Application`
-///   has no graceful-stop API and no way to take a pre-bound listener.
-/// - Dropping a runtime waits for its blocking pool without limit, so with
-///   `#[tokio::test]` the binary hung in about a third of runs on Windows.
-///
-/// The root cause has not been diagnosed upstream.
-/// TODO: link the upstream armature-h1 issue once it is filed.
-///
-/// `shutdown_timeout` abandons the thread after 2 s; it dies with the test
-/// process.
-fn run_with_bounded_shutdown(body: impl std::future::Future<Output = ()>) {
-    let rt = BoundedRuntime(Some(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap(),
-    ));
-    rt.0.as_ref().unwrap().block_on(body);
-}
-#[test]
-fn limits_per_socket_peer_and_ignores_x_forwarded_for() {
-    run_with_bounded_shutdown(limits_per_socket_peer_and_ignores_x_forwarded_for_body());
-}
-
-async fn limits_per_socket_peer_and_ignores_x_forwarded_for_body() {
+#[tokio::test]
+async fn limits_per_socket_peer_and_ignores_x_forwarded_for() {
     const N: u64 = 3;
-    let (port, server) = serve(N).await;
-    let _server = AbortOnDrop(server);
+    let server = serve(N).await;
+    let port = server.port;
 
     // Rotating X-Forwarded-For / X-Real-IP must not mint new buckets.
     for i in 0..N {
@@ -268,4 +252,6 @@ async fn limits_per_socket_peer_and_ignores_x_forwarded_for_body() {
         }
         Err(e) => panic!("cannot bind 127.0.0.2 ({:?}): {e}", e.kind()),
     }
+
+    server.stop().await;
 }
