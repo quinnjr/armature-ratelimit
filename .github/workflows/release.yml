@@ -46,7 +46,7 @@ jobs:
       # read it while packaging, so it must be present beside this crate.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: quinnjr/armature-testkit
+          repository: armature-framework/armature-testkit
           ref: develop
           path: armature-testkit
           persist-credentials: false
@@ -84,7 +84,7 @@ jobs:
           fi
           # A re-run after a successful publish must not fail on "already exists".
           status=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -A 'armature-release-workflow (+https://github.com/quinnjr/armature-ratelimit)' \
+            -A 'armature-release-workflow (+https://github.com/armature-framework/armature-ratelimit)' \
             "https://crates.io/api/v1/crates/$name/$version")
           if [ "$status" = "200" ]; then
             echo "::notice::$name $version is already on crates.io; nothing to publish"
