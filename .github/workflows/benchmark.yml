@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: quinnjr/armature-testkit
+          repository: armature-framework/armature-testkit
           # Pinned: without a ref this takes whatever the default branch holds
           # at the moment the job starts, which made four repos fail when their
           # workflows ran before testkit's own push had landed.
